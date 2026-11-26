@@ -57,3 +57,6 @@ assigning each PLZ to the district of its centre. LLM answers must be checked ag
 
 ## Licence and attribution
 Map data © OpenStreetMap contributors, available under the Open Database Licence (ODbL).
+
+## Streamlit App URL
+https://softwareengineeringproject-group4xsu.streamlit.app/
