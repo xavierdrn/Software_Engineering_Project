@@ -13,6 +13,8 @@ from streamlit_folium                import st_folium
 import core.HelperTools              as ht
 import core.chat                     as chat
 from config                          import pdict as CFG      # only for CRS and thresholds
+from osm_berlin.geo_analysis.domain.assessment import AssessmentRule
+from osm_berlin.geo_analysis.domain.filters import filter_access
 
 
 # =============================================================================
@@ -73,18 +75,6 @@ def filter_category(gdf, col, category):
     return gdf[_split_values(gdf[col]).apply(lambda v: category in v)]
 
 
-def filter_access(gdf, accepted):
-    """Task 6.1: keeps toilets whose 'access' value is in <accepted> ("all" = no filter).
-    None in <accepted> keeps the objects without access tag."""
-    if accepted == "all" or "access" not in gdf.columns:
-        return gdf
-    acc = gdf["access"].astype("string").str.strip().str.lower()
-    keep = acc.isin([v for v in accepted if v is not None])
-    if None in accepted:
-        keep = keep | acc.isna() | (acc == "")
-    return gdf[keep.fillna(False)]
-
-
 # =============================================================================
 # 3) Indicators
 # =============================================================================
@@ -133,14 +123,8 @@ def least_served(agg, gdf_points, key, top_n, uncertain_min):
     else:
         t["share_no_access"] = np.nan
 
-    def flag(r):
-        if r["count"] == 0:
-            return "No toilet mapped - check on site"
-        if r["share_no_access"] >= uncertain_min:
-            return "Uncertain - many toilets without access tag"
-        return "Probably a real gap"
-
-    t["Assessment"] = t.apply(flag, axis=1)
+    rule = AssessmentRule(uncertain_min)
+    t["Assessment"] = t.apply(lambda r: rule.assess(r["count"], r["share_no_access"]), axis=1)
     t = t.sort_values(["value", "count"]).head(top_n).reset_index(drop=True)
     t.index = t.index + 1                                    # rank 1 = least served
     return t[[key, "count", "Einwohner", "area_km2", "value", "share_no_access", "Assessment"]]
