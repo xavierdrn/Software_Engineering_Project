@@ -4,9 +4,6 @@ import json
 import numpy                         as np
 import pandas                        as pd
 import geopandas                     as gpd
-import folium
-from folium.plugins                  import HeatMap, MarkerCluster
-from branca.colormap                 import LinearColormap
 import streamlit                     as st
 from streamlit_folium                import st_folium
 
@@ -15,18 +12,20 @@ import core.chat                     as chat
 from config                          import pdict as CFG      # only for CRS and thresholds
 from osm_berlin.geo_analysis.domain.assessment import AssessmentRule
 from osm_berlin.geo_analysis.domain.filters import filter_access
+from osm_berlin.geo_analysis.domain.indicators import Count, PerKm2, PerTenThousandResidents
+from osm_berlin.geo_analysis.application.use_cases import (CompareAreas, CompareRequest,
+                                                           UnknownAreaError)
+# adapters (infrastructure): the functions that moved there are re-exported for the existing app code
+from osm_berlin.geo_analysis.infrastructure.area_repository import (
+    GeoPandasAreaRepository, area_table, assign_area, residents_by_area)
+from osm_berlin.geo_analysis.infrastructure.area_repository import load_areas as _load_areas
+from osm_berlin.visualization.infrastructure.map_builder import make_map
 
 
 # =============================================================================
 # 1) Loading
 # =============================================================================
-@st.cache_data
-def load_areas(file, key):
-    """Polygons (PLZ or Bezirk) from WKT csv -> GeoDataFrame (one row per area, EPSG:4326)"""
-    df = pd.read_csv("datasets/" + file, sep=";")
-    gdf = gpd.GeoDataFrame(df[[key]], geometry=gpd.GeoSeries.from_wkt(df["geometry"]), crs=CFG["crs_geo"])
-    gdf["geometry"] = gdf.geometry.make_valid()           # repairs self-intersections, if any
-    return gdf.dissolve(by=key, as_index=False)[[key, "geometry"]]
+load_areas = st.cache_data(_load_areas)       # caching is a concern of the interface, not of the adapter
 
 
 @st.cache_data
@@ -45,51 +44,21 @@ def preprop_resid(dfr):
 
 
 # =============================================================================
-# 2) Spatial join and category filter
-# =============================================================================
-def assign_area(gdf_points, gdf_areas, key):
-    """Spatial join: adds column <key> (PLZ / Bezirk) to every point. NaN = outside of all areas.
-    Points exactly on a border can match twice -> only the first match is kept."""
-    pts = gdf_points.drop(columns=[key], errors="ignore")          # avoid key_left / key_right
-    j = gpd.sjoin(pts, gdf_areas[[key, "geometry"]], how="left", predicate="within")
-    j = j[~j.index.duplicated(keep="first")]
-    return j.drop(columns=["index_right"], errors="ignore")
-
-
-
-# =============================================================================
 # 3) Indicators
 # =============================================================================
-def residents_by_area(df_res, gdf_plz, gdf_dis, key):
-    """Residents per PLZ or per Bezirk (columns <key>, Einwohner)."""
-    res = gdf_plz[["PLZ", "geometry"]].merge(df_res, on="PLZ", how="left")
-    if key == "PLZ":
-        return pd.DataFrame(res[["PLZ", "Einwohner"]])
-    # APPROXIMATION: a PLZ that crosses a district border is counted entirely in the district that
-    # contains (or is nearest to) its centre. Residents are not split by area share.
-    cen = res.to_crs(CFG["crs_metric"])
-    cen["geometry"] = cen.geometry.centroid
-    dis = gdf_dis[["Bezirk", "geometry"]].to_crs(CFG["crs_metric"])
-    j = gpd.sjoin_nearest(cen, dis, how="left")
-    j = j[~j.index.duplicated(keep="first")]
-    return j.groupby("Bezirk", as_index=False)["Einwohner"].sum(min_count=1)
+def _indicators():
+    """The indicators of the domain; the 500-residents rule itself lives in domain/indicators.py"""
+    return {"Number": Count(), "Number per km2": PerKm2(),
+            "Number per 10,000 residents": PerTenThousandResidents(CFG["min_residents"])}
 
 
 def aggregate(gdf_points, gdf_areas, key, indicator, residents):
-    """One row per area (also areas without objects = 0) with columns count, area_km2, Einwohner, value"""
-    keys = gdf_points[key].dropna().astype(gdf_areas[key].dtype)      # NaN = outside Berlin
-    counts = keys.value_counts().rename("count").rename_axis(key).reset_index()
-    agg = gdf_areas[[key, "geometry"]].merge(counts, on=key, how="left")
-    agg["count"] = agg["count"].fillna(0).astype(int)
-    agg["area_km2"] = agg.to_crs(CFG["crs_metric"]).geometry.area / 1e6
-    agg = agg.merge(residents[[key, "Einwohner"]], on=key, how="left")
-    if indicator == "Number":
-        agg["value"] = agg["count"].astype(float)
-    elif indicator == "Number per km2":
-        agg["value"] = agg["count"] / agg["area_km2"]
-    else:   # "Number per 10,000 residents"
-        ok = agg["Einwohner"] >= CFG["min_residents"]               # NaN residents -> False
-        agg["value"] = np.where(ok, agg["count"] / agg["Einwohner"] * 10000, np.nan)
+    """One row per area (also areas without objects = 0) with columns count, area_km2, Einwohner, value.
+    The counting is done by the adapter, the value by the domain indicator (None -> NaN = no value)."""
+    agg = area_table(gdf_points, gdf_areas, key, residents)
+    chosen = _indicators()[indicator]
+    values = {area.key: chosen.value(area) for area in GeoPandasAreaRepository(agg, key).list_areas()}
+    agg["value"] = agg[key].astype(str).map(values).astype(float)
     return agg
 
 
@@ -172,37 +141,6 @@ def quality_report(gdf_points, gdf_areas, subcat=None):
 # =============================================================================
 # 5) Map
 # =============================================================================
-def make_map(gdf_points, gdf_agg, maptype, key="PLZ", colors=("yellow", "red"), caption="Value"):
-    """Folium map: choropleth (areas), heatmap or marker clusters (single points)"""
-    m = folium.Map(location=[52.52, 13.40], zoom_start=10, tiles="OpenStreetMap")
-
-    if maptype == "Choropleth":
-        vals = gdf_agg["value"].dropna()
-        vmin, vmax = (float(vals.min()), float(vals.max())) if len(vals) else (0.0, 1.0)
-        if vmax == vmin:
-            vmax = vmin + 1
-        cmap = LinearColormap(list(colors), vmin=vmin, vmax=vmax, caption=caption)
-        g = gdf_agg[[key, "count", "value", "geometry"]].copy()
-        g["value_txt"] = g["value"].map(lambda v: "no value" if pd.isna(v) else f"{v:.2f}")
-
-        def style(feature):
-            v = feature["properties"]["value"]
-            return {"fillColor": "lightgrey" if v is None else cmap(v),
-                    "color": "black", "weight": 0.5, "fillOpacity": 0.7}
-
-        folium.GeoJson(g.to_json(), style_function=style,
-                       tooltip=folium.GeoJsonTooltip(fields=[key, "count", "value_txt"],
-                                                     aliases=[key, "Objects", caption])).add_to(m)
-        cmap.add_to(m)
-    elif maptype == "Heatmap":
-        HeatMap(gdf_points[["lat", "lon"]].values.tolist(), radius=12).add_to(m)
-    else:   # Point map (clusters)
-        mc = MarkerCluster().add_to(m)
-        for lat, lon, name in zip(gdf_points["lat"], gdf_points["lon"], gdf_points["name"]):
-            folium.Marker([lat, lon], tooltip=name if pd.notna(name) else "(no name)").add_to(mc)
-    return m
-
-
 # =============================================================================
 # 6) Streamlit app
 # =============================================================================
@@ -287,6 +225,29 @@ def make_streamlit_app(pdict, df_residents):
                + str(pdict["min_residents"]) + " residents) are not ranked. 'share_no_access' = share of the "
                "shown toilets without OSM access tag. A low value is no proof of a lack of supply: "
                "OSM is less complete in outer districts.")
+
+    # Priority 1: compare two areas. The use case computes it, the page only displays the result.
+    st.subheader("Compare two areas")
+    repo = GeoPandasAreaRepository(agg, key)
+    keys = [area.key for area in repo.list_areas()]
+    first_two = [str(k) for k in gaps[key].head(2)] + keys          # default: the two least served
+    default_a, default_b = first_two[0], next((k for k in first_two[1:] if k != first_two[0]), first_two[0])
+    col_a, col_b = st.columns(2)
+    key_a = col_a.selectbox("Area A", keys, index=keys.index(default_a), key="cmp_a_" + key)
+    key_b = col_b.selectbox("Area B", keys, index=keys.index(default_b), key="cmp_b_" + key)
+    try:
+        result = CompareAreas(repo).execute(CompareRequest(key_a, key_b, ind)).comparison
+    except UnknownAreaError as error:
+        st.error(str(error))
+    else:
+        label = pdict["indicator_labels"][ind]
+        show = lambda v: "no value" if v is None else f"{v:.2f}"
+        col_a.metric(f"{result.area_a} - {label}", show(result.value_a))
+        col_b.metric(f"{result.area_b} - {label}", show(result.value_b))
+        if result.less_served:
+            st.write("Less served of the two: **" + result.less_served + "**")
+        if result.note:
+            st.info(result.note)
 
     # Table
     table = pd.DataFrame(agg.drop(columns="geometry")).sort_values("value", ascending=False)
