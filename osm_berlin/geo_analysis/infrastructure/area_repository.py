@@ -1,13 +1,14 @@
 """Adapter of the geo_analysis context: GeoPandas implementation of the AreaRepository port.
 
 All file access and all GeoPandas code of this context lives here. The domain only sees Area objects.
-(Caching with @st.cache_data is the job of the interface, see core/methods.py.)
+(Caching with @st.cache_data is the job of the interface, see main.py.)
 """
 import geopandas as gpd
 import pandas as pd
 
 from config import pdict as CFG
 from osm_berlin.geo_analysis.domain.area import Area
+from osm_berlin.geo_analysis.domain.indicators import Count, PerKm2, PerTenThousandResidents
 
 
 def load_areas(file, key, folder="datasets/"):
@@ -79,3 +80,19 @@ class GeoPandasAreaRepository:
 
     def list_areas(self) -> list[Area]:
         return list(self._areas.values())
+
+
+def _indicators():
+    """The indicators of the domain; the 500-residents rule itself lives in domain/indicators.py"""
+    return {"Number": Count(), "Number per km2": PerKm2(),
+            "Number per 10,000 residents": PerTenThousandResidents(CFG["min_residents"])}
+
+
+def aggregate(gdf_points, gdf_areas, key, indicator, residents):
+    """One row per area (also areas without objects = 0) with columns count, area_km2, Einwohner, value.
+    The counting is done by the adapter, the value by the domain indicator (None -> NaN = no value)."""
+    agg = area_table(gdf_points, gdf_areas, key, residents)
+    chosen = _indicators()[indicator]
+    values = {area.key: chosen.value(area) for area in GeoPandasAreaRepository(agg, key).list_areas()}
+    agg["value"] = agg[key].astype(str).map(values).astype(float)
+    return agg
