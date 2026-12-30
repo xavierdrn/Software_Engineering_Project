@@ -17,6 +17,8 @@ import os
 
 import streamlit as st
 
+from osm_berlin.chatbot_reporting.infrastructure.openai_client import OpenAIClient
+
 SYSTEM_PROMPT = """You are the reporting assistant of an intern at the Berlin Senate Department for Mobility,
 Transport, Climate Protection and Environment (SenMVKU). The intern uses this dashboard to find areas of Berlin
 that are poorly served by publicly accessible toilets, based on OpenStreetMap (OSM) data, and has to report to a
@@ -100,15 +102,6 @@ def _secret(name):
     return os.environ.get(name)
 
 
-def _stream_answer(client, model, messages, max_tokens):
-    """Generator with the text chunks of the answer (for st.write_stream)"""
-    stream = client.chat.completions.create(model=model, messages=messages, stream=True,
-                                            temperature=0.2, max_tokens=max_tokens)
-    for chunk in stream:
-        if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-            yield chunk.choices[0].delta.content
-
-
 # =============================================================================
 # UI
 # =============================================================================
@@ -167,18 +160,12 @@ def render_chat(context, pdict):
     with st.chat_message("user"):
         st.markdown(question)
 
-    try:
-        from openai import OpenAI
-    except ImportError:
-        st.error("Package 'openai' is missing:  pip install openai")
-        return
-
     history  = st.session_state["chat_messages"][-pdict["llm_max_history"]:]
     messages = [{"role": "system", "content": SYSTEM_PROMPT + "\n\n" + context}] + history
     with st.chat_message("assistant"):
         try:
-            client = OpenAI(api_key=api_key, base_url=base_url, timeout=60)
-            answer = st.write_stream(_stream_answer(client, model, messages, pdict["llm_max_tokens"]))
+            client = OpenAIClient(api_key, base_url, model, max_tokens=pdict["llm_max_tokens"])   # LLMClient port
+            answer = st.write_stream(client.stream(messages))
         except Exception as e:                       # wrong key, no credit, wrong model, network ...
             answer = None
             st.session_state["chat_messages"].pop()      # question stays unanswered -> do not keep it
